@@ -379,13 +379,18 @@ enum StorageConcurrency: Sendable {
                     inFlight += 1
                     group.addTask {
                         if file.isPackage {
-                            let fp = PackageScanner.strongContentFingerprint(
-                                packageURL: file.url,
-                                skipHidden: true
-                            )
+                            let fp = await BlockingIO.run {
+                                PackageScanner.strongContentFingerprint(
+                                    packageURL: file.url,
+                                    skipHidden: true
+                                )
+                            }
                             return (i, file, fp)
                         }
-                        return (i, file, ContentHasher.hashFile(at: file.url, size: file.size, mode: mode))
+                        let hash = await BlockingIO.run {
+                            ContentHasher.hashFile(at: file.url, size: file.size, mode: mode)
+                        }
+                        return (i, file, hash)
                     }
                 }
             }

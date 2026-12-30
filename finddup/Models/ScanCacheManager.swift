@@ -21,6 +21,11 @@ class ScanCacheManager {
     private let cacheDirectory: URL
     private let indexURL: URL
     private let lock = NSLock()
+    /// Dedicated serial queue for async plist encoding + atomic disk writes
+    /// so heavy serialization never blocks `ScanPipeline` or cooperative threads.
+    private let diskQueue = DispatchQueue(label: "com.finddup.cache.disk", qos: .utility)
+    /// Per-shard write generation to drop superseded async flushes.
+    private var shardWriteGen: [String: UInt64] = [:]
     /// In-memory shards keyed by `CacheShardID.token`.
     private var loaded: [String: ScanCache] = [:]
     private var didMigrate = false
@@ -287,27 +292,47 @@ class ScanCacheManager {
                 slimmed.preciseFiles[key] = value
             }
         }
-        lock.unlock()
-        let data = slimmed.slimForDisk()
-        lock.lock()
         loaded[id.token] = slimmed
+        let gen = (shardWriteGen[id.token] ?? 0) &+ 1
+        shardWriteGen[id.token] = gen
         lock.unlock()
         
         let url = fileURL(for: id)
-        let write = {
-            Self.writeData(data, to: url)
-        }
         if syncDisk {
-            write()
+            let data = slimmed.slimForDisk()
+            lock.lock()
+            if shardWriteGen[id.token] == gen {
+                loaded[id.token] = slimmed
+            }
+            lock.unlock()
+            Self.writeData(data, to: url)
             updateIndex(id: id, shard: slimmed)
         } else {
-            updateIndex(id: id, shard: slimmed)
-            Task.detached(priority: .utility) {
-                write()
-                await MainActor.run {
+            let snapshot = slimmed
+            diskQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let isCurrent = self.shardWriteGen[id.token] == gen
+                self.lock.unlock()
+                guard isCurrent else { return }
+                
+                var mutable = snapshot
+                let data = mutable.slimForDisk()
+                
+                self.lock.lock()
+                let stillCurrent = self.shardWriteGen[id.token] == gen
+                if stillCurrent {
+                    self.loaded[id.token] = mutable
+                }
+                self.lock.unlock()
+                guard stillCurrent else { return }
+                
+                Self.writeData(data, to: url)
+                self.updateIndex(id: id, shard: mutable)
+                DispatchQueue.main.async {
                     NotificationCenter.default.post(
                         name: ScanCacheManager.didChangeNotification,
-                        object: ScanCacheManager.shared
+                        object: self
                     )
                 }
             }

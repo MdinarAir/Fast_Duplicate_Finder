@@ -150,16 +150,20 @@ final class DuplicateFinder: ObservableObject {
             
             // Wall clock for the whole run (must equal enumerate + pipeline phases).
             let scanWallStart = Date()
+            let activeFolders = FileEnumerator.deduplicateRoots(folders)
+            await BlockingIO.run {
+                VolumeKind.warm(roots: activeFolders)
+            }
             
             // 1) Warm hash cache off the main actor — first launch decodes a multi‑MB plist
             // and used to freeze the UI at 5% “Scanning files…”.
-            if !ScanCacheManager.shared.areShardsReady(for: folders) {
+            if !ScanCacheManager.shared.areShardsReady(for: activeFolders) {
                 self.currentPhase = "scan.phase.initializing".localized
                 self.scanProgress = "scan.prepare.cache".localized
                 self.scanProgressPercent = 0.03
-                await Task.detached(priority: .userInitiated) {
-                    _ = ScanCacheManager.shared.loadCache(for: folders)
-                }.value
+                await BlockingIO.run {
+                    _ = ScanCacheManager.shared.loadCache(for: activeFolders)
+                }
                 if cancelFlag.isCancelled || Task.isCancelled {
                     self.scanProgress = "scan.cancelled".localized
                     self.scanProgressPercent = 0
@@ -173,8 +177,8 @@ final class DuplicateFinder: ObservableObject {
             self.currentPhase = "scan.phase.scanning".localized
             self.scanProgress = "scan.files".localized
             self.scanProgressPercent = 0.05
-            let hasNetworkRoot = folders.contains {
-                VolumeKind.classify(path: $0.path, volumeIsLocal: nil)
+            let hasNetworkRoot = activeFolders.contains {
+                VolumeKind.isNetwork($0)
             }
             if hasNetworkRoot {
                 self.scanProgress = "scan.files.network".localized
@@ -182,16 +186,18 @@ final class DuplicateFinder: ObservableObject {
             
             let enumStarted = Date()
             let enumerated = await Task.detached(priority: .userInitiated) {
-                let packageHashCache = ScanCacheManager.shared.loadCache(for: folders).cachedFiles
+                let packageHashCache = await BlockingIO.run {
+                    ScanCacheManager.shared.loadCache(for: activeFolders).cachedFiles
+                }
                 return await FileEnumerator.enumerate(
-                    folders: folders,
+                    folders: activeFolders,
                     settings: settings,
                     packageHashCache: packageHashCache,
                     isCancelled: { cancelFlag.isCancelled },
                     onProgress: { update in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            self.applyEnumerationProgress(update, started: enumStarted, folderCount: folders.count)
+                            self.applyEnumerationProgress(update, started: enumStarted, folderCount: activeFolders.count)
                         }
                     }
                 )
@@ -207,7 +213,7 @@ final class DuplicateFinder: ObservableObject {
             }
             
             // 2) Global size → hash pipeline (off main actor)
-            let roots = folders
+            let roots = activeFolders
             let result = await self.pipeline.findDuplicates(
                 files: enumerated,
                 scanRoots: roots,
@@ -404,27 +410,34 @@ final class DuplicateFinder: ObservableObject {
         folderCount: Int
     ) {
         currentPhase = "scan.phase.scanning".localized
+        let totalFolders = max(update.folderCount, max(folderCount, 1))
+        let folderTag = totalFolders > 1
+            ? "[\(min(update.folderIndex + 1, totalFolders))/\(totalFolders)] \(update.folderName)"
+            : update.folderName
         if update.isNetwork {
             scanProgress = "scan.files.network".localized
             phaseProgress = "scan.files.network.detail".localized(
-                update.folderName,
+                folderTag,
                 update.visited,
                 update.files
             )
         } else {
             scanProgress = "scan.files.found".localized(update.files)
-            phaseProgress = "scan.phase.progress".localized(folderCount)
+            phaseProgress = "scan.phase.progress".localized(totalFolders)
                 + " · "
                 + "scan.files.visited".localized(update.visited, update.files)
         }
         
-        // Progress from items visited (dirs + files) — moves even when few files validated yet
-        let scale = update.isNetwork ? 1500.0 : 6000.0
-        let byCount = 0.05 + 0.40 * (1.0 - exp(-Double(update.visited) / scale))
-        // Time crawl so a stalled NAS listing never sits at 5% for minutes
+        // Distribute 0.05...0.45 evenly across scan roots so multi-folder NAS scans
+        // keep advancing smoothly instead of pegging at 45% on the first folder.
+        let sliceSpan = 0.40 / Double(totalFolders)
+        let sliceBase = 0.05 + sliceSpan * Double(min(update.folderIndex, totalFolders - 1))
+        let scale = update.isNetwork ? 2500.0 : 8000.0
+        let inFolderFrac = 1.0 - exp(-Double(update.folderVisited) / scale)
+        let byFolder = sliceBase + sliceSpan * min(0.96, inFolderFrac)
         let elapsed = Date().timeIntervalSince(started)
-        let byTime = 0.05 + min(0.28, elapsed * (update.isNetwork ? 0.012 : 0.008))
-        scanProgressPercent = min(0.45, max(byCount, byTime))
+        let byTime = 0.05 + min(0.20, elapsed * (update.isNetwork ? 0.008 : 0.005))
+        scanProgressPercent = min(0.45, max(byFolder, byTime))
     }
     
     private func applyProgress(_ update: ScanProgressUpdate) {
@@ -472,22 +485,68 @@ enum FileEnumerator {
         var files: Int
         var isNetwork: Bool
         var folderName: String
+        var folderIndex: Int = 0
+        var folderCount: Int = 1
+        var folderVisited: Int = 0
     }
     
-    /// Thread-safe progress counters for parallel NAS subtree listing.
+    /// Common NAS / OS metadata and recycle directories that hold huge numbers of
+    /// thumbnails or trash items and slow down SMB enumeration dramatically.
+    private static let noiseDirectoryNames: Set<String> = [
+        "@eadir",
+        "#recycle",
+        "@recycle",
+        ".@__thumb",
+        ".spotlight-v100",
+        ".trashes",
+        "$recycle.bin",
+        "system volume information",
+        ".temporaryitems",
+        ".fseventsd",
+        ".documentrevisions-v100"
+    ]
+    
+    static func isNoiseDirectoryName(_ name: String) -> Bool {
+        noiseDirectoryNames.contains(name.lowercased())
+    }
+    
+    /// Remove duplicate or child folders that are already covered by a parent root.
+    static func deduplicateRoots(_ folders: [URL]) -> [URL] {
+        let sorted = folders.sorted {
+            $0.path.standardizedPath.count < $1.path.standardizedPath.count
+        }
+        var kept: [(url: URL, path: String)] = []
+        kept.reserveCapacity(sorted.count)
+        for url in sorted {
+            let p = url.path.standardizedPath
+            let covered = kept.contains { existing in
+                p == existing.path || p.hasPrefix(existing.path + "/")
+            }
+            if !covered {
+                kept.append((url, p))
+            }
+        }
+        return kept.map(\.url)
+    }
+    
+    /// Thread-safe progress counters + throttle for parallel NAS subtree listing.
     private final class ProgressBucket: @unchecked Sendable {
         private let lock = NSLock()
         private(set) var visited = 0
         private(set) var files = 0
+        private var lastEmit = Date.distantPast
         
-        func add(visited deltaV: Int, files deltaF: Int) -> (visited: Int, files: Int) {
+        func add(visited deltaV: Int, files deltaF: Int) -> (visited: Int, files: Int, shouldEmit: Bool) {
             lock.lock()
             self.visited += deltaV
             self.files += deltaF
+            let now = Date()
+            let shouldEmit = now.timeIntervalSince(lastEmit) >= 0.18
+            if shouldEmit { lastEmit = now }
             let v = self.visited
             let f = self.files
             lock.unlock()
-            return (v, f)
+            return (v, f, shouldEmit)
         }
         
         func snapshot() -> (visited: Int, files: Int) {
@@ -509,6 +568,7 @@ enum FileEnumerator {
         var all: [FileInfo] = []
         var totalVisited = 0
         var totalFiles = 0
+        let folderCount = max(folders.count, 1)
         
         // Package interior walks dominate /Applications scans — reuse durable hash cache by path+mtime.
         // Prefer a preloaded map so the first scan does not decode the plist on the UI task.
@@ -519,11 +579,14 @@ enum FileEnumerator {
                 visited: 0,
                 files: 0,
                 isNetwork: VolumeKind.isNetwork(first),
-                folderName: first.lastPathComponent
+                folderName: first.lastPathComponent,
+                folderIndex: 0,
+                folderCount: folderCount,
+                folderVisited: 0
             ))
         }
         
-        for folder in folders {
+        for (folderIndex, folder) in folders.enumerated() {
             if isCancelled() { break }
             let isNetwork = VolumeKind.isNetwork(folder)
             let name = folder.lastPathComponent
@@ -542,27 +605,35 @@ enum FileEnumerator {
                             visited: baseVisited + visited,
                             files: baseFiles + files,
                             isNetwork: true,
-                            folderName: name
+                            folderName: name,
+                            folderIndex: folderIndex,
+                            folderCount: folderCount,
+                            folderVisited: visited
                         ))
                     }
                 )
             } else {
-                batch = enumerateSubtree(
-                    folder,
-                    settings: settings,
-                    packageHashCache: packageHashCache,
-                    isNetwork: false,
-                    manageSecurityScope: true,
-                    isCancelled: isCancelled,
-                    onTick: { visited, files in
-                        onProgress(Progress(
-                            visited: baseVisited + visited,
-                            files: baseFiles + files,
-                            isNetwork: false,
-                            folderName: name
-                        ))
-                    }
-                )
+                batch = await BlockingIO.run {
+                    enumerateSubtree(
+                        folder,
+                        settings: settings,
+                        packageHashCache: packageHashCache,
+                        isNetwork: false,
+                        manageSecurityScope: true,
+                        isCancelled: isCancelled,
+                        onTick: { visited, files in
+                            onProgress(Progress(
+                                visited: baseVisited + visited,
+                                files: baseFiles + files,
+                                isNetwork: false,
+                                folderName: name,
+                                folderIndex: folderIndex,
+                                folderCount: folderCount,
+                                folderVisited: visited
+                            ))
+                        }
+                    )
+                }
             }
             
             totalVisited = baseVisited + batch.visited
@@ -572,7 +643,10 @@ enum FileEnumerator {
                 visited: totalVisited,
                 files: totalFiles,
                 isNetwork: isNetwork,
-                folderName: name
+                folderName: name,
+                folderIndex: folderIndex,
+                folderCount: folderCount,
+                folderVisited: batch.visited
             ))
         }
         return all
@@ -599,24 +673,26 @@ enum FileEnumerator {
             options.insert(.skipsHiddenFiles)
         }
         
-        let children: [URL]
-        do {
-            children = try FileManager.default.contentsOfDirectory(
+        let shallowResult: [URL]? = await BlockingIO.run {
+            try? FileManager.default.contentsOfDirectory(
                 at: folder,
                 includingPropertiesForKeys: keys,
                 options: settings.skipHiddenFiles ? [.skipsHiddenFiles] : []
             )
-        } catch {
+        }
+        guard let children = shallowResult else {
             // Fallback: single-threaded full walk if shallow list fails
-            return enumerateSubtree(
-                folder,
-                settings: settings,
-                packageHashCache: packageHashCache,
-                isNetwork: true,
-                manageSecurityScope: false,
-                isCancelled: isCancelled,
-                onTick: onTick
-            )
+            return await BlockingIO.run {
+                enumerateSubtree(
+                    folder,
+                    settings: settings,
+                    packageHashCache: packageHashCache,
+                    isNetwork: true,
+                    manageSecurityScope: false,
+                    isCancelled: isCancelled,
+                    onTick: onTick
+                )
+            }
         }
         
         var rootFiles: [FileInfo] = []
@@ -628,6 +704,7 @@ enum FileEnumerator {
         for url in children {
             if isCancelled() { break }
             visited += 1
+            if settings.skipSystemFiles && isNoiseDirectoryName(url.lastPathComponent) { continue }
             if settings.skipSystemFiles && isSystemPath(url) { continue }
             let ext = url.pathExtension.lowercased()
             if !ext.isEmpty && settings.excludedExtensions.contains(ext) { continue }
@@ -679,34 +756,38 @@ enum FileEnumerator {
                     next += 1
                     inFlight += 1
                     group.addTask {
-                        // Local counters; flush into shared bucket for UI (not every entry).
-                        var lastFlushV = 0
-                        var lastFlushF = 0
-                        let batch = enumerateSubtree(
-                            dir,
-                            settings: settings,
-                            packageHashCache: packageHashCache,
-                            isNetwork: true,
-                            manageSecurityScope: false,
-                            isCancelled: isCancelled,
-                            onTick: { v, f in
-                                let dV = v - lastFlushV
-                                let dF = f - lastFlushF
-                                guard dV >= 40 || dF >= 10 else { return }
-                                lastFlushV = v
-                                lastFlushF = f
-                                let snap = progress.add(visited: dV, files: dF)
-                                onTick(snap.visited, snap.files)
+                        await BlockingIO.run {
+                            // Local counters; flush into shared bucket for UI (throttled).
+                            var lastFlushV = 0
+                            var lastFlushF = 0
+                            let batch = enumerateSubtree(
+                                dir,
+                                settings: settings,
+                                packageHashCache: packageHashCache,
+                                isNetwork: true,
+                                manageSecurityScope: false,
+                                isCancelled: isCancelled,
+                                onTick: { v, f in
+                                    let dV = v - lastFlushV
+                                    let dF = f - lastFlushF
+                                    guard dV >= 40 || dF >= 10 else { return }
+                                    lastFlushV = v
+                                    lastFlushF = f
+                                    let snap = progress.add(visited: dV, files: dF)
+                                    if snap.shouldEmit {
+                                        onTick(snap.visited, snap.files)
+                                    }
+                                }
+                            )
+                            // Flush remainder so totals match final batch.visited/files
+                            let remV = batch.visited - lastFlushV
+                            let remF = batch.files.count - lastFlushF
+                            if remV > 0 || remF > 0 {
+                                _ = progress.add(visited: remV, files: remF)
                             }
-                        )
-                        // Flush remainder so totals match final batch.visited/files
-                        let remV = batch.visited - lastFlushV
-                        let remF = batch.files.count - lastFlushF
-                        if remV > 0 || remF > 0 {
-                            _ = progress.add(visited: remV, files: remF)
+                            // Return zero visited/files so outer merge does not double-count
+                            return (batch.files, 0)
                         }
-                        // Return zero visited/files so outer merge does not double-count
-                        return (batch.files, 0)
                     }
                 }
             }
@@ -781,6 +862,10 @@ enum FileEnumerator {
                 onTick(visited, results.count)
             }
             
+            if settings.skipSystemFiles && isNoiseDirectoryName(url.lastPathComponent) {
+                enumerator.skipDescendants()
+                continue
+            }
             let ext = url.pathExtension.lowercased()
             if !ext.isEmpty && settings.excludedExtensions.contains(ext) { continue }
             if settings.skipSystemFiles && isSystemPath(url) { continue }

@@ -161,7 +161,7 @@ enum PackageScanner: Sendable {
             return nil
         }
         
-        let root = packageURL.standardizedFileURL.path
+        let root = packageURL.path.standardizedPath
         var entries: [(String, Int64)] = []
         var total: Int64 = 0
         
@@ -172,7 +172,7 @@ enum PackageScanner: Sendable {
                 let size = Int64(values.fileSize ?? 0)
                 guard size > 0 else { continue }
                 
-                let full = url.standardizedFileURL.path
+                let full = url.path.standardizedPath
                 // Relative path from package root
                 var rel: String
                 if full.hasPrefix(root) {

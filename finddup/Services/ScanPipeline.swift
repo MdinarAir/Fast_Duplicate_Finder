@@ -46,7 +46,8 @@ actor ScanPipeline {
         var timing = ScanTimingBreakdown()
         let finalHashMode = ContentHasher.finalMode(for: mode)
         
-        func cancelled() -> Bool { !runs.isActive(myGen) }
+        let runs = self.runs
+        let cancelled: @Sendable () -> Bool = { !runs.isActive(myGen) }
         
         let prepareStart = Date()
         let unique = pathDedupe(files)
@@ -254,38 +255,48 @@ actor ScanPipeline {
             await reportHashProgress(force: true)
             
             if networkScan {
-                // NAS: single-pass turboFinal only (no partial second open), path-ordered chunks
-                let chunkSize = max(concurrency * 4, 8)
-                var i = 0
-                var sinceFlush = 0
-                while i < needHashAll.count {
-                    if cancelled() { break }
-                    let end = min(i + chunkSize, needHashAll.count)
-                    let slice = Array(needHashAll[i..<end])
-                    i = end
-                    let results = await hashFiles(slice, mode: finalHashMode, concurrency: concurrency, isCancelled: cancelled)
-                    for (file, hash) in results {
-                        guard let hash, ContentHasher.isFinalHash(hash, for: mode) else {
-                            stats.errorFiles += 1
-                            continue
-                        }
+                // NAS: single-pass turboFinal only (no partial second open), continuous sliding
+                // window over path-ordered files, dedicated blocking I/O + per-file timeout,
+                // and incremental-only cache flush (never re-bucketing the full cache).
+                var pendingFlush: [String: CachedFileInfo] = [:]
+                pendingFlush.reserveCapacity(2048)
+                
+                await streamHashFiles(
+                    needHashAll,
+                    mode: finalHashMode,
+                    concurrency: concurrency,
+                    perFileTimeout: 30,
+                    isCancelled: cancelled
+                ) { file, hash in
+                    if let hash, ContentHasher.isFinalHash(hash, for: mode) {
                         finalGroups[hash, default: []].append(file)
-                        cache.cachedFiles[file.pathKey] = CachedFileInfo(
+                        let rec = CachedFileInfo(
                             url: file.url,
                             size: file.size,
                             modificationDate: file.modificationDate,
                             hash: hash
                         )
+                        cache.cachedFiles[file.pathKey] = rec
+                        pendingFlush[file.pathKey] = rec
                         hashedCount += 1
-                        sinceFlush += 1
+                    } else {
+                        stats.errorFiles += 1
                     }
+                    
                     await reportHashProgress()
-                    // Progressive merge so a long NAS hash is not lost if a later home scan
-                    // finishes first or the app quits mid-run.
-                    if sinceFlush >= 2000 {
-                        sinceFlush = 0
-                        ScanCacheManager.shared.upsertEntries(cache.cachedFiles, syncDisk: false)
+                    
+                    // Progressive delta merge so a long NAS hash is not lost mid-run
+                    // without re-bucketing or blocking on the entire cache.
+                    if pendingFlush.count >= 2000 {
+                        let batch = pendingFlush
+                        pendingFlush.removeAll(keepingCapacity: true)
+                        ScanCacheManager.shared.upsertEntries(batch, syncDisk: false)
                     }
+                }
+                
+                if !pendingFlush.isEmpty {
+                    ScanCacheManager.shared.upsertEntries(pendingFlush, syncDisk: false)
+                    pendingFlush.removeAll()
                 }
             } else {
                 let small = needHashAll.filter { $0.size <= ContentHasher.smallFileThreshold }
@@ -652,6 +663,75 @@ actor ScanPipeline {
         return String(format: "ls2:%016llx%016llx", outer0.digest(), outer1.digest())
     }
     
+    /// Continuous sliding-window hasher for large / NAS scans: streams each completed
+    /// file immediately without chunk barriers, runs blocking I/O off the cooperative
+    /// pool, and applies a per-file timeout so one stalled SMB file cannot hang the scan.
+    private func streamHashFiles(
+        _ files: [FileInfo],
+        mode: ContentHasher.Mode,
+        concurrency: Int,
+        perFileTimeout: TimeInterval?,
+        isCancelled: @escaping @Sendable () -> Bool,
+        onResult: (FileInfo, String?) async -> Void
+    ) async {
+        var next = 0
+        var inFlight = 0
+        
+        await withTaskGroup(of: (FileInfo, String?).self) { group in
+            func enqueue() {
+                while next < files.count && inFlight < concurrency {
+                    if isCancelled() { return }
+                    let file = files[next]
+                    next += 1
+                    inFlight += 1
+                    group.addTask {
+                        if file.isPackage {
+                            if let pre = file.precomputedHash {
+                                return (file, pre)
+                            }
+                            let work: @Sendable () -> String? = {
+                                PackageScanner.makePackageItem(
+                                    at: file.url,
+                                    skipHidden: true,
+                                    minSize: 0,
+                                    maxSize: Int64.max
+                                )?.precomputedHash
+                            }
+                            let h: String?
+                            if let timeout = perFileTimeout {
+                                h = await BlockingIO.runWithTimeout(seconds: timeout, fallback: nil, work)
+                            } else {
+                                h = await BlockingIO.run(work)
+                            }
+                            return (file, h)
+                        }
+                        let work: @Sendable () -> String? = {
+                            ContentHasher.hashFile(at: file.url, size: file.size, mode: mode)
+                        }
+                        let hash: String?
+                        if let timeout = perFileTimeout {
+                            hash = await BlockingIO.runWithTimeout(seconds: timeout, fallback: nil, work)
+                        } else {
+                            hash = await BlockingIO.run(work)
+                        }
+                        return (file, hash)
+                    }
+                }
+            }
+            
+            enqueue()
+            for await (file, hash) in group {
+                inFlight -= 1
+                if isCancelled() {
+                    group.cancelAll()
+                    break
+                }
+                await onResult(file, hash)
+                enqueue()
+            }
+        }
+    }
+    
     private func hashFiles(
         _ files: [FileInfo],
         mode: ContentHasher.Mode,
@@ -677,15 +757,19 @@ actor ScanPipeline {
                             if let pre = file.precomputedHash {
                                 return (i, file, pre)
                             }
-                            let rebuilt = PackageScanner.makePackageItem(
-                                at: file.url,
-                                skipHidden: true,
-                                minSize: 0,
-                                maxSize: Int64.max
-                            )
+                            let rebuilt = await BlockingIO.run {
+                                PackageScanner.makePackageItem(
+                                    at: file.url,
+                                    skipHidden: true,
+                                    minSize: 0,
+                                    maxSize: Int64.max
+                                )
+                            }
                             return (i, file, rebuilt?.precomputedHash)
                         }
-                        let hash = ContentHasher.hashFile(at: file.url, size: file.size, mode: mode)
+                        let hash = await BlockingIO.run {
+                            ContentHasher.hashFile(at: file.url, size: file.size, mode: mode)
+                        }
                         return (i, file, hash)
                     }
                 }

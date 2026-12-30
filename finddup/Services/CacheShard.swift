@@ -5,16 +5,42 @@ import Foundation
 struct CacheShardID: Hashable, Sendable {
     let token: String
     
+    private static let cacheLock = NSLock()
+    private static var shardByMountKey: [String: CacheShardID] = [:]
+    
     var fileName: String {
         "scan_cache_\(token).plist"
     }
     
     /// Primary id for a live URL (mounted volume).
+    /// Cached per mount-point prefix so bucketing 100k+ NAS paths does zero SMB RPCs.
     static func id(for url: URL) -> CacheShardID {
-        if let uuid = volumeUUID(url) {
-            return CacheShardID(token: "u-\(uuid)")
+        let mountKey = mountPrefix(for: url.path)
+        cacheLock.lock()
+        if let cached = shardByMountKey[mountKey] {
+            cacheLock.unlock()
+            return cached
         }
-        return fallback(forPath: url.path)
+        cacheLock.unlock()
+        
+        let probeURL = (mountKey == "/" || mountKey == "/Volumes") ? url : URL(fileURLWithPath: mountKey)
+        let resolved: CacheShardID
+        if let uuid = volumeUUID(probeURL) ?? volumeUUID(url) {
+            resolved = CacheShardID(token: "u-\(uuid)")
+        } else {
+            resolved = fallback(forPath: url.path)
+        }
+        
+        cacheLock.lock()
+        shardByMountKey[mountKey] = resolved
+        cacheLock.unlock()
+        return resolved
+    }
+    
+    static func resetCacheForTests() {
+        cacheLock.lock()
+        shardByMountKey.removeAll()
+        cacheLock.unlock()
     }
     
     /// Ids to open when scanning `url` — UUID plus path fallback so a migrate-while-unmounted
@@ -39,7 +65,25 @@ struct CacheShardID: Hashable, Sendable {
     }
     
     static func id(forPath path: String) -> CacheShardID {
-        id(for: URL(fileURLWithPath: path))
+        let mountKey = mountPrefix(for: path)
+        cacheLock.lock()
+        if let cached = shardByMountKey[mountKey] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+        return id(for: URL(fileURLWithPath: path))
+    }
+    
+    private static func mountPrefix(for path: String) -> String {
+        if path.hasPrefix("/Volumes/") {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+            if parts.count >= 2 {
+                return "/Volumes/\(parts[1])"
+            }
+            return "/Volumes"
+        }
+        return "/"
     }
     
     private static func volumeUUID(_ url: URL) -> String? {

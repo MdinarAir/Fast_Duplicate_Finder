@@ -455,3 +455,40 @@ struct AppVersionTests {
         #expect(!AppVersion.isNewer("1.0.4", than: "1.0.5"))
     }
 }
+
+struct NASScanReliabilityTests {
+    @Test func deduplicateRootsFoldsNestedFolders() {
+        let roots = [
+            URL(fileURLWithPath: "/Volumes/NAS/Media/Photos/2024"),
+            URL(fileURLWithPath: "/Volumes/NAS/Media"),
+            URL(fileURLWithPath: "/Volumes/NAS/Media/"),
+            URL(fileURLWithPath: "/Volumes/NAS/Media2/Docs")
+        ]
+        let deduped = FileEnumerator.deduplicateRoots(roots).map { $0.path.standardizedPath }
+        #expect(deduped == ["/Volumes/NAS/Media", "/Volumes/NAS/Media2/Docs"])
+    }
+    
+    @Test func noiseDirectoryNamesFiltered() {
+        #expect(FileEnumerator.isNoiseDirectoryName("@eaDir"))
+        #expect(FileEnumerator.isNoiseDirectoryName("#recycle"))
+        #expect(FileEnumerator.isNoiseDirectoryName(".@__thumb"))
+        #expect(FileEnumerator.isNoiseDirectoryName("$RECYCLE.BIN"))
+        #expect(!FileEnumerator.isNoiseDirectoryName("Photos"))
+        #expect(!FileEnumerator.isNoiseDirectoryName("Documents"))
+    }
+    
+    @Test func blockingIOTimeoutReturnsFallback() async {
+        let result = await BlockingIO.runWithTimeout(seconds: 0.05, fallback: -1) {
+            Thread.sleep(forTimeInterval: 0.3)
+            return 42
+        }
+        #expect(result == -1)
+    }
+    
+    @Test func blockingIOTimeoutReturnsValueWhenFast() async {
+        let result = await BlockingIO.runWithTimeout(seconds: 1.0, fallback: -1) {
+            return 42
+        }
+        #expect(result == 42)
+    }
+}

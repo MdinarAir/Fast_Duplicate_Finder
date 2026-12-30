@@ -278,3 +278,19 @@
 /* Language labels */
 "language.english" = "English";
 "language.chinese" = "Chinese";
+
+/* Export & AI Deletion Plan */
+"results.export.menu" = "Export";
+"results.export.menu.help" = "Export duplicate list for AI agents/scripts, or import an AI-generated deletion plan";
+"results.export.jsonl" = "Export JSONL (AI Agent Recommended)";
+"results.export.json" = "Export JSON (Full Manifest)";
+"results.export.csv" = "Export CSV (Spreadsheet)";
+"results.import.plan" = "Import Deletion Plan (JSON)…";
+"results.export.panel.title" = "Export Duplicate Report";
+"results.export.success.title" = "Export Complete";
+"results.export.success.message" = "Exported %d duplicate group(s) to:\n%@";
+"results.export.error.title" = "Export Failed";
+"results.import.panel.title" = "Import AI Deletion Plan";
+"results.import.success.title" = "Deletion Plan Applied";
+"results.import.success.message" = "Marked %d file(s) for cleanup.\nSkipped modified: %d · Not found: %d · Protected full-group deletes: %d\n\nReview the selection and click Clean up to proceed.";
+"results.import.error.title" = "Invalid Deletion Plan";

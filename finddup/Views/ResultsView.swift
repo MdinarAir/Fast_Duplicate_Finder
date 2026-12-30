@@ -42,6 +42,8 @@ struct ResultsView: View {
     /// When true, top filter bar is drawn by parent full-width chrome.
     var embedsTopBar: Bool = true
     var onOpenSettings: (() -> Void)? = nil
+    var onExportReport: ((ReportExportFormat, [DuplicateGroup]) -> Void)? = nil
+    var onImportDeletionPlan: (() -> Void)? = nil
     
     @State private var filter: ResultsListFilter = .all
     /// Bound to the field — updates every keystroke, must stay cheap.
@@ -93,7 +95,15 @@ struct ResultsView: View {
                     },
                     onVerifyAllReview: onVerifyAllReview,
                     onCancelVerify: onCancelVerify,
-                    onOpenSettings: onOpenSettings
+                    onOpenSettings: onOpenSettings,
+                    onExportReport: onExportReport.map { handler in
+                        { format in
+                            let q = flushSearch()
+                            let visible = visibleGroups(query: q)
+                            handler(format, visible)
+                        }
+                    },
+                    onImportDeletionPlan: onImportDeletionPlan
                 )
             }
             
@@ -369,6 +379,8 @@ struct ResultsChromeBar: View {
     let onVerifyAllReview: () -> Void
     var onCancelVerify: (() -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
+    var onExportReport: ((ReportExportFormat) -> Void)? = nil
+    var onImportDeletionPlan: (() -> Void)? = nil
     /// Brand + group count live in metrics strip / window title — not repeated here.
     var showBrand: Bool = false
     
@@ -504,6 +516,46 @@ struct ResultsChromeBar: View {
                     .buttonStyle(.plain)
                     .disabled(isVerifying)
                     .help("results.apply.keep.help".localized)
+                }
+                
+                if onExportReport != nil || onImportDeletionPlan != nil {
+                    Menu {
+                        if let onExportReport {
+                            Button("results.export.jsonl".localized) {
+                                onExportReport(.jsonl)
+                            }
+                            Button("results.export.json".localized) {
+                                onExportReport(.json)
+                            }
+                            Button("results.export.csv".localized) {
+                                onExportReport(.csv)
+                            }
+                        }
+                        if onExportReport != nil && onImportDeletionPlan != nil {
+                            Divider()
+                        }
+                        if let onImportDeletionPlan {
+                            Button("results.import.plan".localized) {
+                                onImportDeletionPlan()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 11, weight: .semibold))
+                            if !compact {
+                                Text("results.export.menu".localized)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, compact ? 6 : 8)
+                        .padding(.vertical, 4)
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .disabled(isVerifying)
+                    .help("results.export.menu.help".localized)
                 }
                 
                 Button(action: onDeletePreview) {

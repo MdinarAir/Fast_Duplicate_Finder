@@ -492,3 +492,99 @@ struct NASScanReliabilityTests {
         #expect(result == 42)
     }
 }
+
+struct ReportExporterAndPlanTests {
+    private func file(_ path: String, size: Int64 = 4096, mtime: TimeInterval = 1_700_000_000) -> FileInfo {
+        FileInfo(
+            url: URL(fileURLWithPath: path),
+            size: size,
+            modificationDate: Date(timeIntervalSince1970: mtime),
+            creationDate: Date(timeIntervalSince1970: mtime)
+        )
+    }
+    
+    @Test func exportsJSONJSONLAndCSV() throws {
+        let a = file("/tmp/archive/photo.jpg", size: 2048)
+        let b = file("/tmp/downloads/photo copy.jpg", size: 2048)
+        let group = DuplicateGroup(
+            files: [a, b],
+            fileSize: 2048,
+            hash: "t128:" + String(repeating: "ab", count: 16),
+            needsReview: false,
+            isVerified: false
+        )
+        let report = ReportExporter.buildReport(
+            groups: [group],
+            selectedForDelete: [b.url],
+            scanRoots: [URL(fileURLWithPath: "/tmp")],
+            totalFilesScanned: 10
+        )
+        
+        #expect(report.schemaVersion == "finddup.report.v1")
+        #expect(report.summary.groupCount == 1)
+        #expect(report.summary.reclaimableBytes == 2048)
+        #expect(report.summary.markedForDeleteCount == 1)
+        #expect(report.groups[0].files[0].suggestedAction == "keep")
+        #expect(report.groups[0].files[1].suggestedAction == "delete")
+        
+        let jsonData = try ReportExporter.encode(report, format: .json)
+        let decoded = try JSONDecoder().decode(DuplicateReport.self, from: jsonData)
+        #expect(decoded.groups.count == 1)
+        
+        let jsonlData = try ReportExporter.encode(report, format: .jsonl)
+        let jsonlLines = String(decoding: jsonlData, as: UTF8.self)
+            .split(separator: "\n")
+        #expect(jsonlLines.count == 2)
+        
+        let csvData = try ReportExporter.encode(report, format: .csv)
+        let csvText = String(decoding: csvData, as: UTF8.self)
+        #expect(csvText.contains("group_id,hash,hash_algorithm"))
+        #expect(csvText.contains("photo copy.jpg"))
+    }
+    
+    @Test func deletionPlanVerifiesMetadataAndPreventsFullGroupDelete() throws {
+        let a = file("/tmp/keep/doc.pdf", size: 1000, mtime: 1_700_000_000)
+        let b = file("/tmp/dup/doc.pdf", size: 1000, mtime: 1_700_000_000)
+        let c = file("/tmp/dup2/doc.pdf", size: 1000, mtime: 1_700_000_000)
+        let group = DuplicateGroup(
+            files: [a, b, c],
+            fileSize: 1000,
+            hash: "t128f:" + String(repeating: "cd", count: 16),
+            isVerified: true
+        )
+        
+        // Plan tries to delete all 3 files + 1 missing file + 1 modified size
+        let json = """
+        {
+          "schema_version": "finddup.plan.v1",
+          "items": [
+            { "path": "/tmp/keep/doc.pdf", "expected_size": 1000, "expected_mtime_epoch": 1700000000 },
+            { "path": "/tmp/dup/doc.pdf", "expected_size": 1000, "expected_mtime_epoch": 1700000000 },
+            { "path": "/tmp/dup2/doc.pdf", "expected_size": 9999 },
+            { "path": "/tmp/missing.pdf" }
+          ]
+        }
+        """.data(using: .utf8)!
+        
+        let plan = try DeletionPlanMatcher.decode(from: json)
+        let result = DeletionPlanMatcher.apply(plan: plan, to: [group])
+        #expect(result.matchedCount == 2)
+        #expect(result.skippedChangedCount == 1)
+        #expect(result.skippedNotFoundCount == 1)
+        #expect(result.protectedGroupsCount == 0)
+        
+        // Now plan tries to delete ALL 3 unmodified files -> safety rail protects keep copy (index 0)
+        let allDeleteJSON = """
+        {
+          "delete_paths": ["/tmp/keep/doc.pdf", "/tmp/dup/doc.pdf", "/tmp/dup2/doc.pdf"]
+        }
+        """.data(using: .utf8)!
+        let allPlan = try DeletionPlanMatcher.decode(from: allDeleteJSON)
+        let safeResult = DeletionPlanMatcher.apply(plan: allPlan, to: [group])
+        #expect(safeResult.protectedGroupsCount == 1)
+        #expect(safeResult.matchedCount == 2)
+        #expect(!safeResult.selectedURLs.contains(a.url))
+        #expect(safeResult.selectedURLs.contains(b.url))
+        #expect(safeResult.selectedURLs.contains(c.url))
+    }
+}

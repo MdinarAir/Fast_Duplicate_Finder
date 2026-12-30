@@ -278,3 +278,19 @@
 /* Language labels */
 "language.english" = "英语";
 "language.chinese" = "中文";
+
+/* 导出与 AI 清理清单 */
+"results.export.menu" = "导出";
+"results.export.menu.help" = "导出重复文件列表供 AI Agent 分析，或导入 AI 生成的清理清单";
+"results.export.jsonl" = "导出 JSONL（推荐 AI Agent 使用）";
+"results.export.json" = "导出 JSON（完整结构化清单）";
+"results.export.csv" = "导出 CSV（表格）";
+"results.import.plan" = "导入清理清单 (JSON)…";
+"results.export.panel.title" = "导出重复文件报告";
+"results.export.success.title" = "导出完成";
+"results.export.success.message" = "已导出 %d 组重复文件至：\n%@";
+"results.export.error.title" = "导出失败";
+"results.import.panel.title" = "导入 AI 清理清单";
+"results.import.success.title" = "已应用清理清单";
+"results.import.success.message" = "已勾选 %d 个待清理文件。\n跳过已变动：%d · 未找到：%d · 保护防全删组：%d\n\n请检查勾选结果后点击「清理」执行。";
+"results.import.error.title" = "无法解析清理清单";

@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var duplicateFinder = DuplicateFinder()
@@ -18,6 +20,9 @@ struct ContentView: View {
     @State private var showingReviewBeforeDelete = false
     @State private var showingPackageIdentityBeforeDelete = false
     @State private var didRestoreFolders = false
+    @State private var ioAlertTitle = ""
+    @State private var ioAlertMessage = ""
+    @State private var showingIOAlert = false
     
     // Deletion settings
     @AppStorage("confirm_before_delete") private var confirmBeforeDelete = true
@@ -102,7 +107,13 @@ struct ContentView: View {
                         timing: duplicateFinder.lastTiming,
                         cacheHits: duplicateFinder.scanStatistics.cachedFiles,
                         newlyHashed: duplicateFinder.scanStatistics.newFiles,
-                        embedsTopBar: true
+                        embedsTopBar: true,
+                        onExportReport: { format, scopedGroups in
+                            exportReport(format: format, groups: scopedGroups)
+                        },
+                        onImportDeletionPlan: {
+                            importDeletionPlan()
+                        }
                     )
                 } else if duplicateFinder.lastOutcome == .completed {
                     NoResultsView(cancelled: false)
@@ -178,6 +189,11 @@ struct ContentView: View {
             Button("alert.cancel".localized, role: .cancel) { }
         } message: {
             Text("review.package.identity.warn.message".localized(duplicateFinder.packageIdentityMismatchCount))
+        }
+        .alert(ioAlertTitle, isPresented: $showingIOAlert) {
+            Button("alert.ok".localized) { }
+        } message: {
+            Text(ioAlertMessage)
         }
         .frame(minWidth: AppTheme.windowMinWidth, minHeight: AppTheme.windowMinHeight)
     }
@@ -357,6 +373,82 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+    }
+    
+    // MARK: - Export & Deletion Plan Import (AI Agent workflow)
+    
+    private func exportReport(format: ReportExportFormat, groups: [DuplicateGroup]) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = format.defaultFileName
+        panel.allowedContentTypes = [format.contentType]
+        panel.title = "results.export.panel.title".localized
+        
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        
+        let selectedSnapshot = filesToDelete
+        let rootsSnapshot = selectedFolders
+        let totalScanned = duplicateFinder.totalFilesScanned
+        
+        Task {
+            do {
+                let data = try await BlockingIO.run { () -> Result<Data, Error> in
+                    do {
+                        let report = ReportExporter.buildReport(
+                            groups: groups,
+                            selectedForDelete: selectedSnapshot,
+                            scanRoots: rootsSnapshot,
+                            totalFilesScanned: totalScanned
+                        )
+                        return .success(try ReportExporter.encode(report, format: format))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.get()
+                try data.write(to: destination, options: .atomic)
+                await MainActor.run {
+                    ioAlertTitle = "results.export.success.title".localized
+                    ioAlertMessage = "results.export.success.message".localized(groups.count, destination.path)
+                    showingIOAlert = true
+                }
+            } catch {
+                await MainActor.run {
+                    ioAlertTitle = "results.export.error.title".localized
+                    ioAlertMessage = error.localizedDescription
+                    showingIOAlert = true
+                }
+            }
+        }
+    }
+    
+    private func importDeletionPlan() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        panel.title = "results.import.panel.title".localized
+        
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        
+        do {
+            let data = try Data(contentsOf: source)
+            let plan = try DeletionPlanMatcher.decode(from: data)
+            let result = DeletionPlanMatcher.apply(plan: plan, to: duplicateFinder.duplicateGroups)
+            filesToDelete = result.selectedURLs
+            ioAlertTitle = "results.import.success.title".localized
+            ioAlertMessage = "results.import.success.message".localized(
+                result.matchedCount,
+                result.skippedChangedCount,
+                result.skippedNotFoundCount,
+                result.protectedGroupsCount
+            )
+            showingIOAlert = true
+        } catch {
+            ioAlertTitle = "results.import.error.title".localized
+            ioAlertMessage = error.localizedDescription
+            showingIOAlert = true
         }
     }
     

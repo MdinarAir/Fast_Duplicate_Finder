@@ -49,7 +49,7 @@ pub fn scan_duplicates<F>(
     mut on_progress: F,
 ) -> ScanResult
 where
-    F: FnMut(ScanProgress),
+    F: FnMut(ScanProgress) + Send,
 {
     let total_start = Instant::now();
     let mut stats = ScanStats::default();

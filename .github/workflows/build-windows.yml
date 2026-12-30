@@ -1,0 +1,58 @@
+name: Build Windows (CLI + Tauri Desktop)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Test Rust core & CLI
+        working-directory: windows
+        run: cargo test --workspace
+
+      - name: Build Windows CLI (finddup.exe)
+        working-directory: windows
+        run: cargo build --release -p finddup-cli
+
+      - name: Package CLI zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
+          Compress-Archive -Path windows\target\release\finddup.exe -DestinationPath dist-artifacts\finddup-windows-x64-cli.zip -Force
+
+      - name: Install Desktop frontend dependencies
+        working-directory: windows/desktop
+        run: npm install
+
+      - name: Build Windows Tauri Desktop Installer
+        working-directory: windows/desktop
+        run: npm run tauri build
+
+      - name: Upload Windows CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: finddup-windows-x64-cli
+          path: dist-artifacts/finddup-windows-x64-cli.zip
+
+      - name: Upload Windows Desktop Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: finddup-windows-x64-desktop
+          path: |
+            windows/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            windows/desktop/src-tauri/target/release/bundle/msi/*.msi

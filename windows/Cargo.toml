@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/finddup-core",
+    "crates/finddup-cli",
+]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Fast Duplicate Finder Contributors"]
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+trash = "5"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }

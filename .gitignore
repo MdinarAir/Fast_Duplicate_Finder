@@ -4,6 +4,10 @@ dist/
 DerivedData/
 *.o
 *.swp
+windows/target/
+windows/desktop/node_modules/
+windows/desktop/dist/
+windows/desktop/src-tauri/target/
 
 # macOS
 .DS_Store
